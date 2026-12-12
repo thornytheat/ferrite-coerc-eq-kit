@@ -11,5 +11,9 @@
   "accretion_rpm_ceiling": 2.40,
   "accretion_downweight": 0.25,
   "max_shard_quarantine_ratio": 0.35,
+  "sparse_missing_channel_count": 3,
+  "max_blind_ratio": 0.10,
+  "max_high_missing_ratio": 0.25,
+  "max_rpm_blackout_ratio": 0.20,
   "min_active_boat_mass_kg": 0.05
 }

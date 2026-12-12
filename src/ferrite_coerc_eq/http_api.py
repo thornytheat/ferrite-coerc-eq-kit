@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ferrite_coerc_eq.ferrite_ckpt.contracts import (
+    BatchScreeningBlockedError,
     IdempotencyConflictError,
     LotNotFoundError,
     RevisionConflictError,
@@ -52,6 +53,13 @@ class FerriteApiRouter:
             if verb == "GET" and path == "/ferrite/checkpoints":
                 limit_vals = query.get("limit", ["20"])
                 limit = max(1, min(200, int(limit_vals[0])))
+                batch_filter = query.get("batch_key", [None])[0]
+                if "screening_events" in query or batch_filter is not None:
+                    return HTTPStatus.OK, {
+                        "screening_events": self._pipeline.list_screening_events(
+                            batch_key=batch_filter, limit=limit,
+                        ),
+                    }
                 return HTTPStatus.OK, self._pipeline.inspect_checkpoints(limit=limit)
 
             if verb == "POST" and path == "/ferrite/calcine/align":
@@ -91,6 +99,10 @@ class FerriteApiRouter:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
         except (RevisionConflictError, IdempotencyConflictError) as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc)}
+        except BatchScreeningBlockedError as exc:
+            # 423 Locked: system circuit breaker hard-blocked the contaminated batch;
+            # weights were not advanced and no committed receipt exists.
+            return HTTPStatus.LOCKED, {"error": str(exc), "screening_report": exc.report}
         except LotNotFoundError as exc:
             return HTTPStatus.NOT_FOUND, {"error": str(exc)}
 

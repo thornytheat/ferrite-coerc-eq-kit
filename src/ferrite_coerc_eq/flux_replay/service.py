@@ -158,8 +158,13 @@ class FluxReplayService:
 
     def run_linear_benchmark(
         self, lots: int, chunk_size: int, rule: OxideScaleRule, policy: MagnetGatePolicy, seed: int = 1415,
+        peak_memory_limit_kb: float = 4096.0, screening_latency_limit_ms: float = 25.0,
     ) -> BenchmarkMetrics:
-        """Measure O(N) chunked throughput, P95 chunk latency, and tracemalloc peak memory."""
+        """Measure O(N) chunked throughput, P95 chunk latency, and tracemalloc peak memory.
+
+        The returned metrics carry explicit guard flags so callers can enforce that
+        magnetic screening latency does not regress and peak memory stays capped.
+        """
         records = generate_kiln_lots(lots, seed=seed, include_edge_cases=True)
         norm_svc, gate_svc = OxideNormService(rule), MagnetGateService(policy)
         base_weights = default_model_weights(rule)
@@ -175,6 +180,8 @@ class FluxReplayService:
             c0 = time.perf_counter()
             ns = norm_svc.normalize_shard(shard, rule)
             gr = gate_svc.evaluate_shards((ns,), policy)
+            # Circuit-breaker evaluation is part of the per-shard screening hot path.
+            gate_svc.evaluate_screening_breaker(gr, policy)
             shard_states.append(self._reducer.reduce_shard(ns, gr.weights_by_key))
             grad_svc.accumulate_shard(ns, gr.weights_by_key, rule)
             lat_ms.append((time.perf_counter() - c0) * 1000.0)
@@ -192,4 +199,5 @@ class FluxReplayService:
         return BenchmarkMetrics(
             lots, chunk_size, len(intake.shards), elapsed, lots / elapsed,
             sorted_lat[p95_idx], peak_bytes / 1024.0, agg.active_count, max_delta if step.step_applied else 0.0,
+            float(peak_memory_limit_kb), float(screening_latency_limit_ms),
         )

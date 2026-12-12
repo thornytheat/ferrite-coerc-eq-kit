@@ -20,6 +20,43 @@ class LotNotFoundError(KeyError):
     """Raised when attempting to retract an unknown batch_key."""
 
 
+class BatchScreeningBlockedError(RuntimeError):
+    """Raised when the magnetic screening circuit breaker blocks a contaminated batch.
+
+    A blocked batch never advances coercivity weights and is never marked committed;
+    callers receive the full breaker report instead of a checkpoint receipt.
+    """
+
+    def __init__(self, batch_key: str, report: dict[str, Any]) -> None:
+        super().__init__(f"Batch '{batch_key}' blocked by magnetic screening circuit breaker: {report.get('reasons')}")
+        self.batch_key = batch_key
+        self.report = report
+
+
+@dataclass(frozen=True)
+class ScreeningEvent:
+    """Persisted record of a system-decided magnetic screening circuit-breaker trip."""
+
+    event_id: int
+    batch_key: str
+    rule_version: str
+    rule_digest: str
+    reasons: tuple[str, ...]
+    report: dict[str, Any]
+    recorded_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "batch_key": self.batch_key,
+            "rule_version": self.rule_version,
+            "rule_digest": self.rule_digest,
+            "reasons": list(self.reasons),
+            "report": self.report,
+            "recorded_at": self.recorded_at,
+        }
+
+
 @dataclass(frozen=True)
 class CheckpointRecord:
     """Persisted model checkpoint snapshot bound to a calcination rule version."""

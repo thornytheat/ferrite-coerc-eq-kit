@@ -92,6 +92,8 @@ class BenchmarkMetrics:
     peak_kb: float
     active_count: int
     max_mode_delta: float
+    peak_memory_limit_kb: float = 4096.0
+    screening_latency_limit_ms: float = 25.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,4 +106,12 @@ class BenchmarkMetrics:
             "peak_kb": round(self.peak_kb, 2),
             "active_count": self.active_count,
             "max_mode_delta": self.max_mode_delta,
+            "peak_memory_limit_kb": self.peak_memory_limit_kb,
+            "screening_latency_limit_ms": self.screening_latency_limit_ms,
+            "peak_memory_within_limit": self.peak_kb <= self.peak_memory_limit_kb,
+            "screening_latency_within_limit": self.p95_ms <= self.screening_latency_limit_ms,
+            "guards_passed": (
+                self.peak_kb <= self.peak_memory_limit_kb
+                and self.p95_ms <= self.screening_latency_limit_ms
+            ),
         }

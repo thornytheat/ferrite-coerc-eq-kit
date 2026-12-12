@@ -29,6 +29,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--lots", type=int, default=600, help="Number of kiln boat records")
     p_bench.add_argument("--chunk-size", type=int, default=32, help="Microbatch chunk size")
     p_bench.add_argument("--seed", type=int, default=1415, help="Deterministic RNG seed")
+    p_bench.add_argument("--peak-memory-limit-kb", type=float, default=4096.0, help="tracemalloc peak memory guard (KB)")
+    p_bench.add_argument("--screening-latency-limit-ms", type=float, default=25.0, help="P95 screening latency guard (ms)")
 
     sub.add_parser("fault-replay", help="Run adversarial equivalence, boundary, and rollback replay")
 
@@ -65,8 +67,11 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict]:
             rule=rule,
             policy=policy,
             seed=args.seed,
+            peak_memory_limit_kb=args.peak_memory_limit_kb,
+            screening_latency_limit_ms=args.screening_latency_limit_ms,
         )
-        return 0, metrics.to_dict()
+        payload = metrics.to_dict()
+        return (0 if payload["guards_passed"] else 1), payload
 
     if args.command == "fault-replay":
         pipe = FerriteCoercivityPipeline(db_path=":memory:")

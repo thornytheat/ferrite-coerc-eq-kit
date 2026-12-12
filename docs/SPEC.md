@@ -37,6 +37,7 @@
 - `lot_receipts`：以 `batch_key` 为主键记录 `payload_hash`、`rule_version`、`status`（`committed` / `retracted`）、接受/隔离计数及对应 `checkpoint_revision`。
 - `checkpoints`：以 `checkpoint_id` 为主键保存模型权重向量 `weights_json`、乐观锁修订号 `revision`、绑定 `rule_version` 与 `rule_digest`、累计样本数及残差 MAE。
 - `checkpoint_history`：保存每次提交、换版与撤回前的完整权重与修订快照，支撑迟到窑次撤回后的确定性回滚。
+- `screening_events`：保存系统磁选熔断事件（`batch_key`、`payload_hash`、绑定规则版本/摘要、熔断原因数组与完整报告 JSON）。熔断事件不触碰检查点权重与批次回执；同 `batch_key` 同负载哈希重试幂等返回原事件。
 
 ## 2. HTTP API 规范
 
@@ -82,9 +83,25 @@
 错误语义：
 - `400`：请求 JSON 非法或缺少 `batch_key` / `records`。
 - `409`：同 `batch_key` 负载哈希冲突（幂等冲突）或 `expected_revision` 与当前检查点修订号不匹配（乐观锁冲突）。
+- `423 Locked`：系统磁选熔断（`ScreeningBreakerReport.tripped=true`）。熔断批**不推进矫顽力权重、不递增检查点修订号、不写已提交回执**，响应体 `screening_report` 给出完整熔断原因与隔离舟清单；熔断事件持久化于 `screening_events` 表。同负载重试幂等返回同一事件，不重复落库。
+
+#### 磁选熔断触发条件（系统自动裁决，不接受人工放行污染批）
+
+| 熔断原因 | 阈值（`MagnetGatePolicy`，可由 `config/flux_bounds.json` 覆盖） |
+|---|---|
+| `quarantine_ratio_exceeds_shard_limit` | 隔离比例 > `max_shard_quarantine_ratio`（默认 0.35） |
+| `blind_probe_ratio_exceeds_limit` | 四通道全缺测（盲区）舟占比 > `max_blind_ratio`（默认 0.10） |
+| `high_missing_ratio_exceeds_limit` | 缺测通道数 ≥ `sparse_missing_channel_count`（默认 3）的舟占比 > `max_high_missing_ratio`（默认 0.25） |
+| `rpm_blackout_ratio_exceeds_limit` | 窑筒转速信号断线（`None`/非有限值）舟占比 > `max_rpm_blackout_ratio`（默认 0.20） |
+| `no_active_samples_after_gating` | 门控后无任何有效样本（含全空舟批） |
+
+单舟门控强制规则：全缺测/高缺测舟与转速断线舟一律隔离（权重 0），**`La-Co` / `La-Co-Ca` 掺杂不构成穿透理由**——缺测与断线检查先于镧钴长尾保留分支；仅当信号完整且转速在界内时，340–450 kA/m 的合法镧钴长尾舟才享受不低于 `longtail_min_weight` 的保留权重。
 
 ### `GET /ferrite/checkpoints`
-返回当前检查点列表、生效规则摘要与最近批次提交回执。
+返回当前检查点列表、生效规则摘要、最近批次提交回执与磁选熔断事件（`screening_events` 字段）。
+附加查询参数：
+- `?screening_events=1`：仅返回最近熔断事件数组。
+- `?batch_key=<key>`：按批次键过滤熔断事件（可与 `limit` 组合）。
 
 ### `POST /ferrite/shards/retract`
 请求体 `{"batch_key": "lot-20261210-001", "reason": "late_kiln_retest"}`，撤回指定已提交批次并回滚检查点。若 `batch_key` 不存在返回 `404`，若已撤回则幂等返回原撤回结果。
@@ -95,8 +112,8 @@
 ## 3. CLI 规范
 
 - `python3 -m ferrite_coerc_eq demo`：执行多温区演示流水线并打印 JSON 诊断报告。
-- `python3 -m ferrite_coerc_eq bench --lots 600 --chunk-size 32`：运行吞吐、P95 时延（毫秒）与 `tracemalloc` 峰值内存（KB）基准测试并输出 JSON。
-- `python3 -m ferrite_coerc_eq fault-replay`：执行五态等价与边界异常对抗回放并输出各项核验结果 JSON。
+- `python3 -m ferrite_coerc_eq bench --lots 600 --chunk-size 32`：运行吞吐、P95 时延（毫秒）与 `tracemalloc` 峰值内存（KB）基准测试并输出 JSON。结果含 `peak_memory_within_limit` / `screening_latency_within_limit` / `guards_passed` 门槛判定，门槛可由 `--peak-memory-limit-kb`（默认 4096）与 `--screening-latency-limit-ms`（默认 25）调整；任一门槛不达标时进程退出码为 `1`。
+- `python3 -m ferrite_coerc_eq fault-replay`：执行五态等价、边界异常、磁选熔断对抗（大面积探头故障、镧钴缺测/断线穿透拦截、熔断幂等、熔断后健康批恢复）与换版失败原子回滚回放并输出各项核验结果 JSON。
 - `python3 -m ferrite_coerc_eq serve --host 0.0.0.0 --port 8080 --db data/ferrite_coerc.db`：启动 HTTP 服务。
 
 ## 4. 二期契约扩展预留

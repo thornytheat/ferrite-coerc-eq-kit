@@ -65,12 +65,55 @@ class TestMagnetGate(unittest.TestCase):
         self.assertEqual(self.svc.evaluate_row(overspeed).weight, self.policy.accretion_downweight)
         self.assertEqual(self.svc.evaluate_row(laco_stall).status, "downweighted")
 
-    def test_sparse_sensor_channels_downweighted_and_padded_ignored(self) -> None:
+    def test_sparse_sensor_channels_quarantined_and_padded_ignored(self) -> None:
         sparse = _row("B-SPARSE", hcj=275.0, missing=(True, True, False, True))
+        blind = _row("B-BLIND", hcj=275.0, missing=(True, True, True, True))
         pad = _row("B-PAD", hcj=0.0, is_active=False)
-        self.assertEqual(self.svc.evaluate_row(sparse).weight, 0.50)
+        self.assertEqual(self.svc.evaluate_row(sparse).status, "quarantined")
+        self.assertEqual(self.svc.evaluate_row(sparse).weight, 0.0)
+        self.assertEqual(self.svc.evaluate_row(blind).reason, "blind_probe_all_channels_missing")
         self.assertEqual(self.svc.evaluate_row(pad).status, "padded")
         self.assertEqual(self.svc.evaluate_row(pad).weight, 0.0)
+
+    def test_laco_high_missing_blind_and_rpm_blackout_cannot_passthrough(self) -> None:
+        # La-Co doping must not bypass missingness / rpm blackout accretion checks.
+        laco_missing = _row("B-LACO-MISS", hcj=405.0, rpm=1.22, grade="La-Co", missing=(True, True, False, True))
+        laco_blind = _row("B-LACO-BLIND", hcj=405.0, rpm=1.22, grade="La-Co", missing=(True, True, True, True))
+        laco_rpm_gone = _row("B-LACO-RPM", hcj=405.0, rpm=None, grade="La-Co")
+        std_rpm_gone = _row("B-STD-RPM", hcj=275.0, rpm=None)
+        for dec in (laco_missing, laco_blind, laco_rpm_gone, std_rpm_gone):
+            out = self.svc.evaluate_row(dec)
+            self.assertEqual(out.status, "quarantined")
+            self.assertEqual(out.weight, 0.0)
+        self.assertEqual(self.svc.evaluate_row(laco_missing).reason, "laco_high_missing_quarantined")
+        self.assertEqual(self.svc.evaluate_row(laco_blind).reason, "laco_blind_probe_quarantined")
+        self.assertEqual(self.svc.evaluate_row(laco_rpm_gone).reason, "laco_rpm_blackout_quarantined")
+        self.assertTrue(self.svc.evaluate_row(laco_rpm_gone).rpm_blackout)
+
+    def test_laco_rpm_out_of_bounds_still_downweighted_when_signal_present(self) -> None:
+        laco_stall = _row("B-LACO-STALL", hcj=395.0, rpm=0.30, grade="La-Co")
+        dec = self.svc.evaluate_row(laco_stall)
+        self.assertEqual(dec.status, "downweighted")
+        self.assertFalse(dec.rpm_blackout)
+        self.assertGreaterEqual(dec.weight, 0.35)
+
+    def test_screening_circuit_breaker_trips_on_batch_missingness(self) -> None:
+        rows = [_row(f"B-OK-{i}", hcj=275.0) for i in range(7)]
+        rows += [_row(f"B-BLIND-{i}", hcj=275.0, missing=(True, True, True, True)) for i in range(3)]
+        report = self.svc.evaluate_rows(rows)
+        self.assertEqual(report.blind_count, 3)
+        self.assertAlmostEqual(report.blind_ratio, 0.30)
+        breaker = self.svc.evaluate_screening_breaker(report)
+        self.assertTrue(breaker.tripped)
+        self.assertIn("blind_probe_ratio_exceeds_limit", breaker.reasons)
+        self.assertEqual(len(breaker.blocked_boat_keys), 3)
+
+    def test_screening_circuit_breaker_clean_batch_passes(self) -> None:
+        rows = [_row(f"B-OK-{i}", hcj=272.0 + i) for i in range(8)]
+        report = self.svc.evaluate_rows(rows)
+        breaker = self.svc.evaluate_screening_breaker(report)
+        self.assertFalse(breaker.tripped)
+        self.assertEqual(breaker.reasons, ())
 
     def test_high_quarantine_ratio_marks_shard_quarantined(self) -> None:
         rows = [

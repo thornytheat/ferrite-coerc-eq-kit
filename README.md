@@ -29,7 +29,7 @@ PYTHONPATH=src python3 -m ferrite_coerc_eq serve --host 127.0.0.1 --port 8080 --
 - `calcine_batch`：回转预烧窑分区测磁批次接入、烧成时段截止边界裁剪、空舟/填充槽位掩码标记与规范键微批切分。
 - `oxide_norm`：版本化铁锶摩尔比、预烧峰值温、窑筒转速与氧分压特征缩放，支持缺失哨兵隔离、极端量纲稳健映射与零方差保护。
 - `hysteresis_sum`：多预烧窑分片确定性归约，基于规范排序、定点缩放整数累加与锚点平移二阶矩合并，保障单条/微批/合批/乱序/分片五态数值一致。
-- `magnet_gate`：窑筒结块异常与磁测探头尖峰分片降权拦截、物理边界裁决，同时保留高镧钴掺杂高矫顽力长尾粉料。
+- `magnet_gate`：窑筒结块异常与磁测探头尖峰分片降权拦截、物理边界裁决，同时保留信号完整的高镧钴掺杂高矫顽力长尾粉料；高缺测/盲区舟与转速断线舟一律隔离，镧钴品级不得穿透。内置系统级磁选熔断裁决，污染批硬拦截并出报告。
 - `coercive_grad`：版本锁定的预烧料矫顽力加权岭回归微批梯度累积、工艺换版清空旧态与梯度范数裁剪步进。
 - `ferrite_ckpt`：SQLite WAL 持久化检查点，提供预烧规则版本表、批次幂等去重回执、乐观锁冲突检测与迟到窑次撤回回滚。
 - `flux_replay`：批前/批后矫顽力残差对账、五态等价对拍验证器与线性吞吐、P95 时延及 `tracemalloc` 峰值内存基准。
@@ -44,8 +44,8 @@ PYTHONPATH=src python3 -m ferrite_coerc_eq serve --host 127.0.0.1 --port 8080 --
 |---|---|
 | `GET /healthz` | 服务存活与数据库连通状态 |
 | `GET /routes` | 列出当前已注册的 HTTP 端点清单 |
-| `POST /ferrite/calcine/align` | 提交分区测磁批次执行分片对齐、门控裁决、梯度步进与检查点持久化 |
-| `GET /ferrite/checkpoints` | 查询当前生效预烧规则、检查点修订号与最近提交回执 |
+| `POST /ferrite/calcine/align` | 提交分区测磁批次执行分片对齐、门控裁决、梯度步进与检查点持久化；系统磁选熔断时返回 `423 Locked` 且不推进权重、不写已提交回执 |
+| `GET /ferrite/checkpoints` | 查询当前生效预烧规则、检查点修订号、最近提交回执与磁选熔断事件（支持 `?screening_events=1` / `?batch_key=` 过滤） |
 | `POST /ferrite/shards/retract` | 撤回已提交的迟到窑次分片并回滚检查点状态 |
 | `POST /ferrite/rules` | 注册并激活新版本预烧工艺规则，隔离旧版累积状态 |
 

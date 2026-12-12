@@ -16,6 +16,7 @@ from ferrite_coerc_eq.oxide_norm.contracts import OxideScaleRule
 from .contracts import (
     CheckpointRecord, CommitBatchResult, IdempotencyConflictError,
     LotNotFoundError, LotReceipt, RetractionResult, RevisionConflictError,
+    ScreeningEvent,
 )
 
 DEFAULT_CHECKPOINT_ID = "primary"
@@ -25,6 +26,8 @@ SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS checkpoints (checkpoint_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, rule_version TEXT NOT NULL, rule_digest TEXT NOT NULL, weights_json TEXT NOT NULL, accum_samples INTEGER NOT NULL, total_weight REAL NOT NULL, residual_mae REAL NOT NULL, updated_at TEXT NOT NULL);"
     "CREATE TABLE IF NOT EXISTS lot_receipts (batch_key TEXT PRIMARY KEY, checkpoint_id TEXT NOT NULL, rule_version TEXT NOT NULL, rule_digest TEXT NOT NULL, payload_hash TEXT NOT NULL, status TEXT NOT NULL, accepted_count INTEGER NOT NULL, quarantined_count INTEGER NOT NULL, checkpoint_revision INTEGER NOT NULL, prev_weights_json TEXT NOT NULL, prev_accum_samples INTEGER NOT NULL, prev_total_weight REAL NOT NULL, prev_residual_mae REAL NOT NULL, summary_json TEXT NOT NULL, committed_at TEXT NOT NULL, retracted_at TEXT);"
     "CREATE TABLE IF NOT EXISTS checkpoint_history (history_id INTEGER PRIMARY KEY AUTOINCREMENT, checkpoint_id TEXT NOT NULL, revision INTEGER NOT NULL, rule_version TEXT NOT NULL, rule_digest TEXT NOT NULL, weights_json TEXT NOT NULL, batch_key TEXT NOT NULL, reason TEXT NOT NULL, recorded_at TEXT NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS screening_events (event_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL, payload_hash TEXT NOT NULL, rule_version TEXT NOT NULL, rule_digest TEXT NOT NULL, reasons_json TEXT NOT NULL, report_json TEXT NOT NULL, recorded_at TEXT NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS idx_screening_events_batch ON screening_events(batch_key);"
 )
 
 
@@ -134,6 +137,70 @@ class FerriteCheckpointStore:
         with self._lock:
             rows = self._conn.execute("SELECT revision, rule_version, rule_digest, batch_key, reason, recorded_at FROM checkpoint_history WHERE checkpoint_id = ? ORDER BY history_id DESC LIMIT ?", (checkpoint_id, int(limit))).fetchall()
             return [dict(r) for r in rows]
+
+    def record_screening_block(
+        self,
+        batch_key: str,
+        payload_hash: str,
+        rule: OxideScaleRule,
+        breaker_report: dict[str, Any],
+    ) -> ScreeningEvent:
+        """Persist a circuit-breaker trip without touching checkpoint weights or receipts.
+
+        Re-posting the same contaminated batch (same canonical payload hash) is idempotent:
+        the original event is returned and no duplicate row is written.
+        """
+        now = _utc_now()
+        reasons = tuple(str(r) for r in breaker_report.get("reasons", ()))
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM screening_events WHERE batch_key = ? ORDER BY event_id DESC LIMIT 1",
+                    (batch_key,),
+                ).fetchone()
+                if existing is not None and existing["payload_hash"] == payload_hash:
+                    self._conn.execute("COMMIT")
+                    return self._row_to_screening_event(existing)
+                report_json = json.dumps(breaker_report, sort_keys=True)
+                cur = self._conn.execute(
+                    "INSERT INTO screening_events (batch_key, payload_hash, rule_version, rule_digest, reasons_json, report_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (batch_key, payload_hash, rule.rule_version, rule.rule_digest, json.dumps(list(reasons)), report_json, now),
+                )
+                self._conn.execute("COMMIT")
+                return ScreeningEvent(
+                    int(cur.lastrowid), batch_key, rule.rule_version, rule.rule_digest,
+                    reasons, breaker_report, now,
+                )
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_screening_events(self, batch_key: str | None = None, limit: int = 50) -> list[ScreeningEvent]:
+        """Return recent circuit-breaker events, optionally filtered by batch_key."""
+        with self._lock:
+            if batch_key is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM screening_events WHERE batch_key = ? ORDER BY event_id DESC LIMIT ?",
+                    (batch_key, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM screening_events ORDER BY event_id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [self._row_to_screening_event(r) for r in rows]
+
+    def _row_to_screening_event(self, row: sqlite3.Row) -> ScreeningEvent:
+        return ScreeningEvent(
+            int(row["event_id"]),
+            str(row["batch_key"]),
+            str(row["rule_version"]),
+            str(row["rule_digest"]),
+            tuple(json.loads(row["reasons_json"])),
+            json.loads(row["report_json"]),
+            str(row["recorded_at"]),
+        )
 
     def commit_batch(self, batch_key: str, payload_hash: str, new_weights: CoerciveModelWeights, accepted_count: int, quarantined_count: int, batch_weight: float, residual_mae: float, summary: dict[str, Any], expected_revision: int | None = None, checkpoint_id: str = DEFAULT_CHECKPOINT_ID) -> CommitBatchResult:
         """Atomically commit a batch receipt and advance checkpoint with optimistic lock."""

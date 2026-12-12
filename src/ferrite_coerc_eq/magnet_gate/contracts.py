@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -22,6 +22,15 @@ class MagnetGatePolicy:
     accretion_rpm_ceiling: float = 2.40
     accretion_downweight: float = 0.25
     max_shard_quarantine_ratio: float = 0.35
+    # --- Batch-level magnetic screening circuit breaker thresholds ---
+    # A boat with >= sparse_missing_channel_count unmeasured channels is "high-missing".
+    sparse_missing_channel_count: int = 3
+    # Batch-wide fraction of active boats whose four probe channels are all missing (blind zone).
+    max_blind_ratio: float = 0.10
+    # Batch-wide fraction of active boats flagged high-missing (includes fully blind boats).
+    max_high_missing_ratio: float = 0.25
+    # Batch-wide fraction of active boats whose drum-rpm signal is disconnected/None.
+    max_rpm_blackout_ratio: float = 0.20
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,6 +46,10 @@ class MagnetGatePolicy:
             "accretion_rpm_ceiling": self.accretion_rpm_ceiling,
             "accretion_downweight": self.accretion_downweight,
             "max_shard_quarantine_ratio": self.max_shard_quarantine_ratio,
+            "sparse_missing_channel_count": self.sparse_missing_channel_count,
+            "max_blind_ratio": self.max_blind_ratio,
+            "max_high_missing_ratio": self.max_high_missing_ratio,
+            "max_rpm_blackout_ratio": self.max_rpm_blackout_ratio,
         }
 
 
@@ -48,6 +61,8 @@ class RecordGateDecision:
     status: str
     weight: float
     reason: str
+    missing_channels: int = 0
+    rpm_blackout: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,6 +78,12 @@ class BatchGateReport:
     padded_count: int
     quarantine_ratio: float
     verdict: str
+    high_missing_count: int = 0
+    blind_count: int = 0
+    rpm_blackout_count: int = 0
+    high_missing_ratio: float = 0.0
+    blind_ratio: float = 0.0
+    rpm_blackout_ratio: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +94,12 @@ class BatchGateReport:
             "padded_count": self.padded_count,
             "quarantine_ratio": round(self.quarantine_ratio, 6),
             "verdict": self.verdict,
+            "high_missing_count": self.high_missing_count,
+            "blind_count": self.blind_count,
+            "rpm_blackout_count": self.rpm_blackout_count,
+            "high_missing_ratio": round(self.high_missing_ratio, 6),
+            "blind_ratio": round(self.blind_ratio, 6),
+            "rpm_blackout_ratio": round(self.rpm_blackout_ratio, 6),
         }
 
 
@@ -93,4 +120,42 @@ class ShardHealthVerdict:
             "hcj_std": round(self.hcj_std, 6),
             "quarantine_ratio": round(self.quarantine_ratio, 6),
             "warnings": list(self.warnings),
+        }
+
+
+@dataclass(frozen=True)
+class ScreeningBreakerReport:
+    """System-decided magnetic screening circuit-breaker verdict for one batch.
+
+    When ``tripped`` is True the batch is contaminated/unobservable and the pipeline
+    must not advance coercivity weights or mark the batch as committed.
+    """
+
+    tripped: bool
+    active_count: int
+    quarantined_count: int
+    quarantine_ratio: float
+    high_missing_count: int
+    blind_count: int
+    rpm_blackout_count: int
+    high_missing_ratio: float
+    blind_ratio: float
+    rpm_blackout_ratio: float
+    reasons: tuple[str, ...] = field(default_factory=tuple)
+    blocked_boat_keys: tuple[tuple[str, int, str], ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tripped": self.tripped,
+            "active_count": self.active_count,
+            "quarantined_count": self.quarantined_count,
+            "quarantine_ratio": round(self.quarantine_ratio, 6),
+            "high_missing_count": self.high_missing_count,
+            "blind_count": self.blind_count,
+            "rpm_blackout_count": self.rpm_blackout_count,
+            "high_missing_ratio": round(self.high_missing_ratio, 6),
+            "blind_ratio": round(self.blind_ratio, 6),
+            "rpm_blackout_ratio": round(self.rpm_blackout_ratio, 6),
+            "reasons": list(self.reasons),
+            "blocked_boat_count": len(self.blocked_boat_keys),
         }

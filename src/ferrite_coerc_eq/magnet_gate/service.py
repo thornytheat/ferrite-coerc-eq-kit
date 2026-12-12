@@ -10,7 +10,7 @@ from typing import Sequence
 from ferrite_coerc_eq.hysteresis_sum.contracts import HysteresisAggregate
 from ferrite_coerc_eq.oxide_norm.contracts import NormalizedOxideRow, NormalizedShard
 
-from .contracts import BatchGateReport, MagnetGatePolicy, RecordGateDecision, ShardHealthVerdict
+from .contracts import BatchGateReport, MagnetGatePolicy, RecordGateDecision, ScreeningBreakerReport, ShardHealthVerdict
 
 
 def load_gate_policy(config_path: str | Path | None = None) -> MagnetGatePolicy:
@@ -32,6 +32,10 @@ def load_gate_policy(config_path: str | Path | None = None) -> MagnetGatePolicy:
         accretion_rpm_ceiling=float(raw.get("accretion_rpm_ceiling", 2.40)),
         accretion_downweight=float(raw.get("accretion_downweight", 0.25)),
         max_shard_quarantine_ratio=float(raw.get("max_shard_quarantine_ratio", 0.35)),
+        sparse_missing_channel_count=int(raw.get("sparse_missing_channel_count", 3)),
+        max_blind_ratio=float(raw.get("max_blind_ratio", 0.10)),
+        max_high_missing_ratio=float(raw.get("max_high_missing_ratio", 0.25)),
+        max_rpm_blackout_ratio=float(raw.get("max_rpm_blackout_ratio", 0.20)),
     )
 
 
@@ -53,28 +57,45 @@ class MagnetGateService:
             return RecordGateDecision(key, "padded", 0.0, "empty_or_padded_boat")
 
         hcj = row.hcj_ka_m
-        if not math.isfinite(hcj) or hcj <= 0.0 or hcj < pol.hcj_min_ka_m:
-            return RecordGateDecision(key, "quarantined", 0.0, "hcj_below_physical_floor")
-
+        missing_count = sum(1 for flag in row.missing_mask if flag)
+        blind = missing_count >= 4
+        high_missing = missing_count >= pol.sparse_missing_channel_count
+        # A disconnected drum-rpm probe (None / non-finite) is itself an accretion blind spot:
+        # it must never silently read as "rpm within bounds".
         rpm = row.raw_drum_rpm
-        accretion = rpm is not None and math.isfinite(rpm) and (rpm < pol.accretion_rpm_floor or rpm > pol.accretion_rpm_ceiling)
+        rpm_blackout = rpm is None or not math.isfinite(rpm)
+        accretion_oob = (not rpm_blackout) and (rpm < pol.accretion_rpm_floor or rpm > pol.accretion_rpm_ceiling)
+        is_laco = row.dopant_grade in pol.longtail_grades
 
-        if row.dopant_grade in pol.longtail_grades and pol.longtail_hcj_min_ka_m <= hcj <= pol.longtail_hcj_max_ka_m:
-            if accretion:
-                return RecordGateDecision(key, "downweighted", max(pol.accretion_downweight, 0.35), "longtail_with_kiln_accretion")
-            return RecordGateDecision(key, "longtail_preserved", max(pol.longtail_min_weight, 0.90), "high_coercivity_laco_preserved")
-
+        if not math.isfinite(hcj) or hcj <= 0.0 or hcj < pol.hcj_min_ka_m:
+            return RecordGateDecision(key, "quarantined", 0.0, "hcj_below_physical_floor", missing_count, rpm_blackout)
         if hcj > pol.longtail_hcj_max_ka_m:
-            return RecordGateDecision(key, "quarantined", 0.0, "hcj_above_physical_ceiling")
+            return RecordGateDecision(key, "quarantined", 0.0, "hcj_above_physical_ceiling", missing_count, rpm_blackout)
+
+        # High-missing / fully blind boats are unobservable. La-Co doping never grants a
+        # pass-through: missingness and rpm blackouts are quarantined before long-tail review.
+        if blind:
+            reason = "laco_blind_probe_quarantined" if is_laco else "blind_probe_all_channels_missing"
+            return RecordGateDecision(key, "quarantined", 0.0, reason, missing_count, rpm_blackout)
+        if high_missing:
+            reason = "laco_high_missing_quarantined" if is_laco else "high_missing_sensor_channels"
+            return RecordGateDecision(key, "quarantined", 0.0, reason, missing_count, rpm_blackout)
+        if rpm_blackout:
+            reason = "laco_rpm_blackout_quarantined" if is_laco else "drum_rpm_signal_blackout"
+            return RecordGateDecision(key, "quarantined", 0.0, reason, missing_count, rpm_blackout)
+
+        if is_laco and pol.longtail_hcj_min_ka_m <= hcj <= pol.longtail_hcj_max_ka_m:
+            if accretion_oob:
+                return RecordGateDecision(key, "downweighted", max(pol.accretion_downweight, 0.35), "longtail_with_kiln_accretion", missing_count, False)
+            return RecordGateDecision(key, "longtail_preserved", max(pol.longtail_min_weight, 0.90), "high_coercivity_laco_preserved", missing_count, False)
+
         if hcj > pol.hcj_max_ka_m:
             if (hcj - pol.hcj_max_ka_m) > pol.probe_spike_delta_ka_m:
-                return RecordGateDecision(key, "quarantined", 0.0, "probe_spike_exceeded")
-            return RecordGateDecision(key, "downweighted", pol.probe_spike_downweight, "probe_spike_downweighted")
-        if accretion:
-            return RecordGateDecision(key, "downweighted", pol.accretion_downweight, "kiln_wall_accretion_rpm")
-        if sum(1 for flag in row.missing_mask if flag) >= 3:
-            return RecordGateDecision(key, "downweighted", 0.50, "sparse_sensor_channels")
-        return RecordGateDecision(key, "accepted", 1.0, "nominal")
+                return RecordGateDecision(key, "quarantined", 0.0, "probe_spike_exceeded", missing_count, False)
+            return RecordGateDecision(key, "downweighted", pol.probe_spike_downweight, "probe_spike_downweighted", missing_count, False)
+        if accretion_oob:
+            return RecordGateDecision(key, "downweighted", pol.accretion_downweight, "kiln_wall_accretion_rpm", missing_count, False)
+        return RecordGateDecision(key, "accepted", 1.0, "nominal", missing_count, False)
 
     def evaluate_rows(self, rows: Sequence[NormalizedOxideRow], policy: MagnetGatePolicy | None = None) -> BatchGateReport:
         """Evaluate all rows in canonical order and summarize gate disposition counts."""
@@ -101,13 +122,71 @@ class MagnetGateService:
         else:
             verdict = "pass"
 
+        active_decisions = [d for d in decisions if d.status != "padded"]
+        high_missing = sum(1 for d in active_decisions if d.missing_channels >= pol.sparse_missing_channel_count)
+        blind = sum(1 for d in active_decisions if d.missing_channels >= 4)
+        rpm_blackout = sum(1 for d in active_decisions if d.rpm_blackout)
+        denom = float(len(active_decisions)) if active_decisions else 0.0
+
         return BatchGateReport(
             tuple(decisions), weights_by_key, counts["accepted"], counts["downweighted"],
             counts["quarantined"], counts["longtail_preserved"], counts["padded"], q_ratio, verdict,
+            high_missing, blind, rpm_blackout,
+            (high_missing / denom) if denom else 0.0,
+            (blind / denom) if denom else 0.0,
+            (rpm_blackout / denom) if denom else 0.0,
         )
 
     def evaluate_shards(self, shards: Sequence[NormalizedShard], policy: MagnetGatePolicy | None = None) -> BatchGateReport:
         return self.evaluate_rows([row for shard in shards for row in shard.rows], policy=policy)
+
+    def evaluate_screening_breaker(
+        self,
+        gate_report: BatchGateReport,
+        policy: MagnetGatePolicy | None = None,
+    ) -> ScreeningBreakerReport:
+        """System-level circuit breaker: decide whether a contaminated batch must be blocked.
+
+        The breaker trips deterministically when probe-wide quarantine ratio, blind-zone
+        ratio, high-missing ratio, or drum-rpm blackout ratio exceeds the pinned policy.
+        Tripped batches must never advance coercivity weights nor be marked committed.
+        """
+        pol = policy or self._policy
+        active_total = (
+            gate_report.accepted_count + gate_report.downweighted_count
+            + gate_report.quarantined_count + gate_report.longtail_preserved_count
+        )
+        reasons: list[str] = []
+        if active_total > 0 and gate_report.quarantine_ratio > pol.max_shard_quarantine_ratio:
+            reasons.append("quarantine_ratio_exceeds_shard_limit")
+        if gate_report.blind_ratio > pol.max_blind_ratio:
+            reasons.append("blind_probe_ratio_exceeds_limit")
+        if gate_report.high_missing_ratio > pol.max_high_missing_ratio:
+            reasons.append("high_missing_ratio_exceeds_limit")
+        if gate_report.rpm_blackout_ratio > pol.max_rpm_blackout_ratio:
+            reasons.append("rpm_blackout_ratio_exceeds_limit")
+        if active_total == 0:
+            reasons.append("no_active_samples_after_gating")
+
+        blocked_keys = tuple(
+            d.canonical_key
+            for d in gate_report.decisions
+            if d.status == "quarantined"
+        )
+        return ScreeningBreakerReport(
+            tripped=bool(reasons),
+            active_count=active_total,
+            quarantined_count=gate_report.quarantined_count,
+            quarantine_ratio=gate_report.quarantine_ratio,
+            high_missing_count=gate_report.high_missing_count,
+            blind_count=gate_report.blind_count,
+            rpm_blackout_count=gate_report.rpm_blackout_count,
+            high_missing_ratio=gate_report.high_missing_ratio,
+            blind_ratio=gate_report.blind_ratio,
+            rpm_blackout_ratio=gate_report.rpm_blackout_ratio,
+            reasons=tuple(reasons),
+            blocked_boat_keys=blocked_keys,
+        )
 
     def assess_aggregate_health(
         self,
